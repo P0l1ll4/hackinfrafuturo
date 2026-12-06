@@ -297,7 +297,8 @@ async def test_gmaps_full_lifecycle_ttl_cooldown_delta_and_benchmarks(tmp_path: 
     assert any("80 fotos" in h and "4" in h for h in res.summary.profile_gap_highlights)
 
     calls_after_first = len(fake_apify.calls)
-    assert calls_after_first == 2  # 1 places + 1 reviews
+    # Cliente nuevo: 1 búsqueda por nombre + 1 descubrimiento por rubro + 1 de reseñas.
+    assert calls_after_first == 3
 
     # 2. Segunda consulta dentro del TTL de 7 días -> Cache Hit ($0 Apify)
     current_now = current_now + timedelta(days=3)
@@ -420,14 +421,3 @@ def test_gmaps_http_routes(tmp_path: Path) -> None:
         assert client.get("/api/v1/gmaps/places/no_existe/reviews").status_code == 404
     finally:
         app.dependency_overrides.clear()
-
-
-def test_is_same_business_accepts_longer_maps_names() -> None:
-    from app.modules.gmaps.normalizer import is_same_business
-
-    long_name = "Clínica Veterinaria Sebanic Mascotas - Sucursal Rancagua"
-    assert is_same_business("Sebanic mascotas", long_name, "veterinaria y peluquería")
-    assert is_same_business("Bigotitos", "Bigotitos Clínica Veterinaria", "veterinaria")
-    # Solo palabras del rubro, u otro negocio: no es la pyme cliente.
-    assert not is_same_business("Veterinaria", "Bigotitos Clínica Veterinaria", "veterinaria")
-    assert not is_same_business("Sebanic mascotas", "ZooMundo", "veterinaria")

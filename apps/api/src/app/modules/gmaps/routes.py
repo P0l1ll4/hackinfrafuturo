@@ -7,6 +7,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.modules.gmaps.apify_client import GmapsCollectorError, GmapsNoPlacesFoundError
+from app.modules.gmaps.matching import ClientNotConfirmedError
 from app.modules.gmaps.schemas import (
     Client,
     GmapsAnalyzeRequest,
@@ -28,9 +29,20 @@ async def analyze_competitors(
     payload: GmapsAnalyzeRequest,
     service: GmapsServiceDep,
 ) -> GmapsAnalyzeResponse:
-    """Descubre competidores, captura perfiles de Maps y reseñas de 24 meses (TTL 7 días)."""
+    """Descubre competidores, captura perfiles de Maps y reseñas de 24 meses (TTL 7 días).
+
+    Si la pyme cliente no queda confirmada no hay informe: 409 con opciones si es ambigua y
+    404 si no se encontró.
+    """
     try:
         return await service.analyze_competitors(payload)
+    except ClientNotConfirmedError as exc:
+        code = (
+            status.HTTP_409_CONFLICT
+            if exc.result.status == "ambiguous"
+            else status.HTTP_404_NOT_FOUND
+        )
+        raise HTTPException(code, exc.result.model_dump(mode="json")) from exc
     except GmapsNoPlacesFoundError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     except GmapsCollectorError as exc:

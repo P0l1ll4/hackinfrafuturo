@@ -7,6 +7,8 @@ Todas las tools siguen el mismo estándar (`ToolConfig`):
 - `prepare`: completa/corrige los argumentos con los datos guardados del negocio.
 - `digest`: hechos clave en texto plano, insumo del consejo final del diagnóstico.
 - `format_result`: mensajes de WhatsApp con el detalle, cuando se pide sola.
+- `needs_user`: si el resultado es una pregunta al cliente (ej. cuál es su ficha de Maps);
+  el diagnóstico se corta ahí y se envía `format_result`.
 
 El flujo principal es el diagnóstico (`DIAGNOSIS_TOOL`): corre `PIPELINE` en orden
 (Google Maps → Instagram → IA) y con los `digest` de cada una se escribe UN consejo simple.
@@ -29,6 +31,10 @@ Args = dict[str, Any]
 Data = dict[str, Any]
 
 
+def _never(_: Data) -> bool:
+    return False
+
+
 @dataclass(frozen=True)
 class ToolConfig:
     label: str
@@ -37,6 +43,7 @@ class ToolConfig:
     prepare: Callable[[Args, Session], Args]
     digest: Callable[[Data], str]
     format_result: Callable[[Data], list[str]]
+    needs_user: Callable[[Data], bool] = _never
 
 
 # ---------- Google Maps: competencia local ----------
@@ -49,6 +56,27 @@ def prepare_gmaps(args: Args, s: Session) -> Args:
         "city": s.city or args.get("city"),
         "client_name": s.business or args.get("client_name"),
     }
+
+
+GMAPS_QUESTION_STATUSES = {"ambiguous", "not_found"}
+GMAPS_CHOICE_RULE = (
+    "Úsala también, sin esperar al diagnóstico, cuando el cliente responda a las opciones de su "
+    "negocio en Google Maps (client_choice con su respuesta tal cual, ej. '2' o 'la de Reñaca'), "
+    "mande el link de su ficha de Maps (client_maps_url) o la dirección del local (client_location). "
+    "Cuando su negocio quede confirmado, ofrécele retomar el diagnóstico."
+)
+
+
+def gmaps_needs_user(data: Data) -> bool:
+    return data.get("status") in GMAPS_QUESTION_STATUSES
+
+
+def _gmaps_question(data: Data) -> list[str]:
+    lines = [data.get("message") or "No pude confirmar cuál es tu negocio en Google Maps."]
+    for i, c in enumerate(data.get("candidates") or [], start=1):
+        address = f" — {c['address']}" if c.get("address") else ""
+        lines.append(f"{i}. *{c.get('name')}*{address} ({c.get('rating', 0):.1f}⭐)")
+    return ["\n".join(lines)]
 
 
 def _gmaps_top(data: Data, n: int = 3) -> list[dict[str, Any]]:
@@ -96,6 +124,8 @@ def digest_gmaps(data: Data) -> str:
 
 
 def format_gmaps(data: Data) -> list[str]:
+    if gmaps_needs_user(data):
+        return _gmaps_question(data)
     s = data.get("summary") or {}
     if not s.get("total_competitors"):
         return ["No encontré competidores de tu rubro en Google Maps para esa ciudad."]
@@ -118,6 +148,14 @@ def format_gmaps(data: Data) -> list[str]:
             f"{i}. {c['place'].get('name')} — {c['place'].get('rating', 0):.1f}⭐ "
             f"({c['place'].get('reviews_count', 0)} reseñas)"
             for i, c in enumerate(top, start=1)
+        ]
+    match = data.get("match") or {}
+    if match.get("method") in {"cache", "search"}:
+        address = f" ({match['address']})" if match.get("address") else ""
+        lines += [
+            "",
+            f"Usé la ficha *{match.get('name')}*{address}. "
+            "Si no es tu negocio, mándame el link de Maps.",
         ]
     return ["\n".join(lines)]
 
@@ -345,11 +383,12 @@ _ONLY_IF_ASKED = (
 TOOL_CONFIGS: dict[str, ToolConfig] = {
     "gmaps_analyze_competitors": ToolConfig(
         label="Google Maps",
-        rule=_ONLY_IF_ASKED.format(what="su competencia en Google Maps"),
+        rule=f"{_ONLY_IF_ASKED.format(what='su competencia en Google Maps')} {GMAPS_CHOICE_RULE}",
         working="Revisando a tu competencia en Google Maps 📍. Tarda unos minutos; te escribo al terminar.",
         prepare=prepare_gmaps,
         digest=digest_gmaps,
         format_result=format_gmaps,
+        needs_user=gmaps_needs_user,
     ),
     "instagram_scrape_top_competitors": ToolConfig(
         label="Instagram",

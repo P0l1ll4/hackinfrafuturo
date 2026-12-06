@@ -12,6 +12,7 @@ dependencies = [
   "httpx>=0.27",
   "apify-client>=1.8.0",
   "python-multipart>=0.0.34",
+  "rapidfuzz>=3.14.7",
 ]
 
 [dependency-groups]

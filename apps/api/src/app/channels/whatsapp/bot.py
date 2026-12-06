@@ -388,6 +388,11 @@ class WhatsAppAgent:
                 tool_name=step.tool_name,
                 ok=data is not None,
             )
+            if data is not None and step.config and step.config.needs_user(data):
+                # El paso necesita una respuesta del cliente: se corta el diagnóstico y se le
+                # envía la pregunta de ese paso, como si lo hubiera pedido solo.
+                job = Job([step])
+                break
 
         diagnosis: str | None = None
         try:

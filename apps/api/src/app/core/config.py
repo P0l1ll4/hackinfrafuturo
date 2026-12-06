@@ -51,6 +51,10 @@ class Settings(BaseSettings):
     gmaps_default_max_competitors: int = Field(default=5, ge=1, le=20)
     gmaps_max_reviews_per_place: int = Field(default=50, ge=1, le=500)
     gmaps_delta_known_streak_cutoff: int = Field(default=5, ge=1)
+    # Emparejamiento del nombre que da el cliente con su ficha de Maps (puntaje 0-100)
+    gmaps_match_high: float = Field(default=90.0, ge=0.0, le=100.0)
+    gmaps_match_min_margin: float = Field(default=10.0, ge=0.0, le=100.0)
+    gmaps_match_low: float = Field(default=60.0, ge=0.0, le=100.0)
 
     # WhatsApp (canal conversacional que invoca los Agent Tools)
     whatsapp_data_dir: Path = Path("data/whatsapp")

@@ -163,11 +163,13 @@ class GmapsStorage:
             existing = data.get(place.place_id)
             merged = place.model_dump(mode="json")
             if isinstance(existing, dict):
-                # Conservar marcas de sincronización previas si no se sobreescriben explícitamente.
+                # Conservar marcas de sincronización y el ranking por rubro si no se
+                # sobreescriben explícitamente (la búsqueda por nombre no trae ranking).
                 for field in (
                     "last_synced_at",
                     "last_manual_refresh_at",
                     "last_reviews_count_synced",
+                    "maps_rank_position",
                 ):
                     if merged.get(field) is None and existing.get(field) is not None:
                         merged[field] = existing[field]

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 JobType = Literal["discovery", "reviews_backfill", "reviews_delta", "manual_refresh"]
 JobStatus = Literal["queued", "running", "completed", "failed", "skipped"]
+MatchMethod = Literal["link", "place_id", "choice", "stored", "cache", "search"]
 
 
 def new_id() -> str:
@@ -66,6 +67,26 @@ class Review(BaseModel):
     suspicious_burst_flagged: bool = False
 
 
+class MatchCandidate(BaseModel):
+    """Ficha de Maps que podría ser la pyme cliente, con su puntaje de emparejamiento."""
+
+    place_id: str
+    name: str
+    address: str | None = None
+    rating: float = 0.0
+    score: float = Field(ge=0.0, le=100.0)
+
+
+class ClientMatch(BaseModel):
+    """Ficha de Maps confirmada como la pyme cliente y cómo se llegó a ella."""
+
+    place_id: str
+    name: str
+    address: str | None = None
+    score: float | None = None
+    method: MatchMethod
+
+
 class Client(BaseModel):
     """PyME cliente registrada (`clients`, clave `client_id`)."""
 
@@ -77,6 +98,9 @@ class Client(BaseModel):
     radius_meters: int = Field(default=3000, ge=100)
     refresh_weekday: int = Field(ge=0, le=6)
     created_at: str = Field(default_factory=utc_now_iso)
+    # Opciones mostradas al cliente cuando su nombre calza con varias fichas.
+    pending_candidates: list[MatchCandidate] = Field(default_factory=list)
+    pending_expires_at: str | None = None
 
 
 class ClientCompetitor(BaseModel):
@@ -154,12 +178,37 @@ class GmapsAnalyzeRequest(BaseModel):
         default=None,
         description="place_id opcional de la pyme cliente en Google Maps",
     )
+    client_maps_url: str | None = Field(
+        default=None,
+        max_length=2000,
+        description="Link de Google Maps de la pyme cliente (también maps.app.goo.gl)",
+    )
+    client_location: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Dirección o barrio de la pyme cliente, para afinar la búsqueda por nombre",
+    )
+    client_choice: str | None = Field(
+        default=None,
+        max_length=200,
+        description="Respuesta del cliente a las opciones mostradas ('2', 'la de Reñaca', ...)",
+    )
     max_competitors: int = Field(default=5, ge=1, le=20)
     max_reviews_per_place: int = Field(default=50, ge=1, le=300)
     force_refresh: bool = False
 
 
+class GmapsClientMatchResult(BaseModel):
+    """Respuesta cuando la pyme cliente no quedó confirmada: no se genera informe."""
+
+    status: Literal["ambiguous", "not_found"]
+    message: str
+    candidates: list[MatchCandidate] = Field(default_factory=list)
+
+
 class GmapsAnalyzeResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    match: ClientMatch | None = None
     client: Client | None = None
     client_benchmark: PlaceBenchmark | None = None
     summary: CompetitorGroupSummary

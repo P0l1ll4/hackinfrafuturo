@@ -126,29 +126,6 @@ def normalize_text(value: str) -> str:
     return re.sub(r"\s+", " ", without_accents).strip()
 
 
-_NAME_STOPWORDS = {"el", "la", "los", "las", "de", "del", "y", "e", "en", "spa", "ltda"}
-
-
-def is_same_business(client_name: str, place_name: str, pyme_type: str = "") -> bool:
-    """¿El local de Maps es la pyme cliente? Google suele usar nombres más largos.
-
-    "Sebanic mascotas" coincide con "Clínica Veterinaria Sebanic Mascotas - Sucursal Rancagua":
-    todas las palabras del nombre dado están en el de Maps. Las palabras del rubro no bastan
-    por sí solas ("Veterinaria" no coincide con cualquier veterinaria).
-    """
-    client = normalize_text(client_name)
-    place = normalize_text(place_name)
-    if not client or not place:
-        return False
-    if client == place:
-        return True
-    client_words = set(re.findall(r"[a-z0-9]+", client)) - _NAME_STOPWORDS
-    place_words = set(re.findall(r"[a-z0-9]+", place))
-    rubro_words = set(re.findall(r"[a-z0-9]+", normalize_text(pyme_type)))
-    distinctive = client_words - rubro_words
-    return bool(distinctive) and client_words <= place_words
-
-
 def resolve_rubro_key(pyme_type: str) -> str:
     norm = normalize_text(pyme_type)
     for key in CATEGORY_RULES:

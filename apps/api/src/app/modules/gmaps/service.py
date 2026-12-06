@@ -9,14 +9,23 @@ import zlib
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
+import httpx
+
 from app.core.config import get_settings
 from app.core.logging import log_event
 from app.modules.gmaps.apify_client import GmapsApifyCollector
+from app.modules.gmaps.links import place_id_from_url, place_url, resolve_maps_url
+from app.modules.gmaps.matching import (
+    ClientNotConfirmedError,
+    decide_match,
+    location_key,
+    rank_candidates,
+    resolve_choice,
+)
 from app.modules.gmaps.normalizer import (
     build_group_summary,
     build_place_benchmark,
     haversine_meters,
-    is_same_business,
     normalize_iso_utc,
     normalize_review,
     normalize_text,
@@ -25,11 +34,15 @@ from app.modules.gmaps.normalizer import (
 from app.modules.gmaps.schemas import (
     Client,
     ClientCompetitor,
+    ClientMatch,
     GmapsAnalyzeRequest,
     GmapsAnalyzeResponse,
     GmapsCacheStats,
+    GmapsClientMatchResult,
     GmapsManualRefreshRequest,
     GmapsManualRefreshResponse,
+    MatchCandidate,
+    MatchMethod,
     PlaceBenchmark,
     PlaceProfile,
     RefreshJob,
@@ -38,6 +51,20 @@ from app.modules.gmaps.schemas import (
 from app.modules.gmaps.storage import GmapsStorage, get_gmaps_storage
 
 logger = logging.getLogger("app.modules.gmaps.service")
+
+NAME_SEARCH_LIMIT = 5
+PENDING_CHOICE_TTL = timedelta(minutes=30)
+AMBIGUOUS_MESSAGE = (
+    "Encontré más de un negocio parecido a «{name}» en Google Maps. ¿Cuál es el tuyo? "
+    "Responde con el número o mándame el link de tu ficha de Maps."
+)
+NOT_FOUND_MESSAGE = (
+    "No encontré «{name}» en Google Maps en {city}. "
+    "¿Me mandas el link de tu ficha de Maps o la dirección del local?"
+)
+BAD_LINK_MESSAGE = (
+    "No pude abrir ese link de Google Maps. ¿Me mandas otro link o la dirección del local?"
+)
 
 
 def assign_refresh_weekday(seed: str) -> int:
@@ -58,6 +85,7 @@ class GmapsService:
         delta_known_streak_cutoff: int | None = None,
         collector_factory: Callable[[], GmapsApifyCollector] | None = None,
         now_provider: Callable[[], datetime] | None = None,
+        url_resolver: Callable[[str], str] | None = None,
     ) -> None:
         settings = get_settings()
         self.storage = storage
@@ -79,7 +107,11 @@ class GmapsService:
             if delta_known_streak_cutoff is not None
             else settings.gmaps_delta_known_streak_cutoff
         )
+        self.match_high = settings.gmaps_match_high
+        self.match_min_margin = settings.gmaps_match_min_margin
+        self.match_low = settings.gmaps_match_low
         self._collector_factory = collector_factory
+        self._url_resolver = url_resolver or resolve_maps_url
         self._now_provider = now_provider or (lambda: datetime.now(UTC))
         self._sync_lock = asyncio.Lock()
 
@@ -104,6 +136,187 @@ class GmapsService:
         if last_touch is None:
             return False
         return (now - last_touch) < timedelta(hours=self.manual_cooldown_hours)
+
+    def _not_confirmed(
+        self,
+        client: Client,
+        status: str,
+        message: str,
+        candidates: Sequence[MatchCandidate],
+        now: datetime,
+    ) -> ClientNotConfirmedError:
+        """Guarda las opciones pendientes (30 min) y arma el error que corta el análisis."""
+        self.storage.upsert_client(
+            client.model_copy(
+                update={
+                    "pending_candidates": list(candidates),
+                    "pending_expires_at": (
+                        normalize_iso_utc(now + PENDING_CHOICE_TTL) if candidates else None
+                    ),
+                }
+            )
+        )
+        return ClientNotConfirmedError(
+            GmapsClientMatchResult(status=status, message=message, candidates=list(candidates))
+        )
+
+    def _pending_expired(self, client: Client, now: datetime) -> bool:
+        expires_at = parse_iso_utc(client.pending_expires_at)
+        return expires_at is None or now >= expires_at
+
+    def _place_by_id(
+        self, place_id: str, get_collector: Callable[[], GmapsApifyCollector]
+    ) -> PlaceProfile | None:
+        return self.storage.get_place(place_id) or get_collector().fetch_place_by_url(
+            place_url(place_id)
+        )
+
+    def _match_by_name(
+        self,
+        client: Client,
+        request: GmapsAnalyzeRequest,
+        *,
+        now: datetime,
+        get_collector: Callable[[], GmapsApifyCollector],
+    ) -> tuple[MatchMethod, MatchCandidate]:
+        """Primero los locales ya guardados en la ciudad; si no alcanza, busca el nombre en Maps."""
+        name = request.client_name or ""
+        location = request.client_location or request.city
+        thresholds = {
+            "high": self.match_high,
+            "min_margin": self.match_min_margin,
+            "low": self.match_low,
+        }
+        city_key = location_key(request.city)
+        pool = {
+            p.place_id: p
+            for p in self.storage.list_places()
+            if p.address and city_key in normalize_text(p.address)
+        }
+        ranked = rank_candidates(
+            name, list(pool.values()), pyme_type=request.pyme_type, location=location
+        )
+        status, picked = decide_match(ranked, **thresholds)
+        method: MatchMethod = "cache"
+
+        if status != "ok":
+            query = f"{name} {request.client_location or ''}".strip()
+            found = get_collector().search_places(
+                query=query, city=request.city, limit=NAME_SEARCH_LIMIT
+            )
+            pool.update({p.place_id: self.storage.upsert_place(p) for p in found})
+            ranked = rank_candidates(
+                name, list(pool.values()), pyme_type=request.pyme_type, location=location
+            )
+            status, picked = decide_match(ranked, **thresholds)
+            method = "search"
+
+        if status == "ambiguous":
+            raise self._not_confirmed(
+                client, "ambiguous", AMBIGUOUS_MESSAGE.format(name=name), picked, now
+            )
+        if status == "not_found":
+            raise self._not_confirmed(
+                client,
+                "not_found",
+                NOT_FOUND_MESSAGE.format(name=name, city=request.city),
+                [],
+                now,
+            )
+        return method, picked[0]
+
+    def _resolve_client_place(
+        self,
+        client: Client,
+        request: GmapsAnalyzeRequest,
+        *,
+        now: datetime,
+        get_collector: Callable[[], GmapsApifyCollector],
+    ) -> tuple[Client, PlaceProfile | None, ClientMatch | None]:
+        """Ficha confirmada de la pyme cliente. Sin confirmar, lanza `ClientNotConfirmedError`.
+
+        Orden: link de Maps > place_id > elección entre opciones pendientes > place_id ya
+        guardado > búsqueda por nombre. Sin nombre ni ficha, el análisis es solo de mercado.
+        """
+        score: float | None = None
+        method: MatchMethod
+        if request.client_maps_url:
+            method = "link"
+            try:
+                url = self._url_resolver(request.client_maps_url)
+            except (ValueError, httpx.HTTPError) as exc:
+                raise self._not_confirmed(client, "not_found", BAD_LINK_MESSAGE, [], now) from exc
+            place_id = place_id_from_url(url)
+            place = (self.storage.get_place(place_id) if place_id else None) or (
+                get_collector().fetch_place_by_url(url)
+            )
+        elif request.client_place_id:
+            method = "place_id"
+            place = self._place_by_id(request.client_place_id, get_collector)
+        elif client.pending_candidates and (
+            request.client_choice or not self._pending_expired(client, now)
+        ):
+            method = "choice"
+            chosen = (
+                resolve_choice(
+                    request.client_choice,
+                    client.pending_candidates,
+                    high=self.match_high,
+                    min_margin=self.match_min_margin,
+                )
+                if request.client_choice and not self._pending_expired(client, now)
+                else None
+            )
+            if chosen is None:
+                raise self._not_confirmed(
+                    client,
+                    "ambiguous",
+                    AMBIGUOUS_MESSAGE.format(name=request.client_name or client.name),
+                    client.pending_candidates,
+                    now,
+                )
+            score = next(c.score for c in client.pending_candidates if c.place_id == chosen)
+            place = self._place_by_id(chosen, get_collector)
+        elif client.place_id:
+            method = "stored"
+            place = self._place_by_id(client.place_id, get_collector)
+        elif request.client_name:
+            method, candidate = self._match_by_name(
+                client, request, now=now, get_collector=get_collector
+            )
+            score = candidate.score
+            place = self.storage.get_place(candidate.place_id)
+        else:
+            return client, None, None
+
+        if place is None:
+            raise self._not_confirmed(
+                client,
+                "not_found",
+                NOT_FOUND_MESSAGE.format(
+                    name=request.client_name or client.name, city=request.city
+                ),
+                [],
+                now,
+            )
+        place = self.storage.upsert_place(place)
+        client = self.storage.upsert_client(
+            client.model_copy(
+                update={
+                    "place_id": place.place_id,
+                    "pending_candidates": [],
+                    "pending_expires_at": None,
+                }
+            )
+        )
+        match = ClientMatch(
+            place_id=place.place_id,
+            name=place.name,
+            address=place.address,
+            score=score,
+            method=method,
+        )
+        return client, place, match
 
     def _find_or_create_client_sync(
         self,
@@ -295,29 +508,25 @@ class GmapsService:
             )
         )
 
+        collector: GmapsApifyCollector | None = None
+
+        def get_collector() -> GmapsApifyCollector:
+            nonlocal collector
+            if collector is None:
+                collector = self._build_collector()
+            return collector
+
         try:
-            existing_links = self.storage.list_client_competitors(client.client_id)
+            client, client_place, match = self._resolve_client_place(
+                client, request, now=now, get_collector=get_collector
+            )
+            own_id = client_place.place_id if client_place else None
+            # La pyme cliente pudo quedar guardada como competidor en un análisis anterior.
             cached_places = [
                 p
-                for link in existing_links
-                if (p := self.storage.get_place(link.place_id)) is not None
+                for link in self.storage.list_client_competitors(client.client_id)
+                if link.place_id != own_id and (p := self.storage.get_place(link.place_id))
             ]
-            # La pyme cliente pudo quedar guardada como competidor (en Maps tiene otro nombre).
-            if request.client_name:
-                own = next(
-                    (
-                        p
-                        for p in cached_places
-                        if is_same_business(request.client_name, p.name, request.pyme_type)
-                    ),
-                    None,
-                )
-                if own is not None:
-                    cached_places = [p for p in cached_places if p.place_id != own.place_id]
-                    if client.place_id != own.place_id:
-                        client = self.storage.upsert_client(
-                            client.model_copy(update={"place_id": own.place_id})
-                        )
 
             all_cached_fresh = (
                 not request.force_refresh
@@ -327,7 +536,6 @@ class GmapsService:
                 )
             )
 
-            collector: GmapsApifyCollector | None = None
             if all_cached_fresh:
                 selected_places = cached_places[: request.max_competitors]
                 stats.places_cache_hit += len(selected_places)
@@ -339,37 +547,26 @@ class GmapsService:
                     client_id=client.client_id,
                     places_count=len(selected_places),
                 )
+                if client_place is not None and not self._is_place_fresh(client_place, now):
+                    self._sync_reviews_for_places_sync(
+                        places=[client_place],
+                        max_reviews_per_place=request.max_reviews_per_place,
+                        force_refresh=False,
+                        now=now,
+                        stats=stats,
+                        collector=collector,
+                    )
             else:
-                collector = self._build_collector()
-                fetch_count = request.max_competitors + (1 if request.client_name else 0)
-                discovered_places = collector.discover_places(
+                discovered_places = get_collector().discover_places(
                     pyme_type=request.pyme_type,
                     city=request.city,
-                    max_places=fetch_count,
+                    max_places=request.max_competitors + (1 if own_id else 0),
                 )
-
-                # Identificar si alguno de los locales descubiertos corresponde a la pyme cliente.
-                client_place: PlaceProfile | None = None
-                competitor_places: list[PlaceProfile] = []
-                norm_client_name = normalize_text(request.client_name or "")
-
                 for place in discovered_places:
-                    is_own = (
-                        (request.client_place_id and place.place_id == request.client_place_id)
-                        or (
-                            bool(norm_client_name)
-                            and is_same_business(norm_client_name, place.name, request.pyme_type)
-                        )
-                    )
-                    if is_own and client_place is None:
+                    if place.place_id == own_id:
+                        # Trae la posición real de la pyme en la búsqueda por rubro.
                         client_place = self.storage.upsert_place(place)
-                        if client.place_id != place.place_id:
-                            client = self.storage.upsert_client(
-                                client.model_copy(update={"place_id": place.place_id})
-                            )
-                    else:
-                        competitor_places.append(place)
-
+                competitor_places = [p for p in discovered_places if p.place_id != own_id]
                 selected_places = competitor_places[: request.max_competitors]
                 all_to_sync = ([client_place] if client_place else []) + selected_places
 
@@ -475,6 +672,7 @@ class GmapsService:
             )
 
             return GmapsAnalyzeResponse(
+                match=match,
                 client=client,
                 client_benchmark=client_benchmark,
                 summary=summary,
@@ -482,6 +680,26 @@ class GmapsService:
                 reviews=all_flagged_reviews,
                 cache_stats=stats,
             )
+        except ClientNotConfirmedError as exc:
+            self.storage.upsert_job(
+                job.model_copy(
+                    update={
+                        "status": "skipped",
+                        "error": f"{exc.result.status}: {exc.result.message}",
+                        "finished_at": normalize_iso_utc(self._now_provider()),
+                    }
+                )
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "gmaps_client_not_confirmed",
+                f"Análisis GMaps sin informe: pyme cliente {exc.result.status} "
+                f"({len(exc.result.candidates)} candidatos)",
+                client_id=client.client_id,
+                match_status=exc.result.status,
+            )
+            raise
         except Exception as exc:
             self.storage.upsert_job(
                 job.model_copy(

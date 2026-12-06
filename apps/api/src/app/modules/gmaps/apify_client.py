@@ -188,6 +188,32 @@ class GmapsApifyCollector:
             )
         return matched
 
+    def _crawl_places(self, run_input: dict[str, Any]) -> list[PlaceProfile]:
+        """Locales sin reseñas ni posición de ranking (no vienen de la búsqueda por rubro)."""
+        raw_places = self._run_actor(
+            PLACES_ACTOR_ID, {**run_input, "maxReviews": 0, "language": "es"}
+        )
+        unique: dict[str, PlaceProfile] = {}
+        for raw_item in raw_places:
+            place = normalize_place(raw_item)
+            unique.setdefault(place.place_id, place)
+        return list(unique.values())
+
+    def search_places(self, *, query: str, city: str, limit: int = 5) -> list[PlaceProfile]:
+        """Busca en Maps por nombre del negocio para encontrar la ficha de la pyme cliente."""
+        return self._crawl_places(
+            {
+                "searchStringsArray": [query.strip()],
+                "locationQuery": city.strip(),
+                "maxCrawledPlacesPerSearch": limit,
+            }
+        )[:limit]
+
+    def fetch_place_by_url(self, url: str) -> PlaceProfile | None:
+        """Ficha exacta a partir de un link de Maps (o de la URL armada con su place_id)."""
+        places = self._crawl_places({"startUrls": [{"url": url}], "maxCrawledPlacesPerSearch": 1})
+        return places[0] if places else None
+
     @staticmethod
     def _build_place_url(place: PlaceProfile) -> str:
         if place.url and place.url.startswith(("http://", "https://")):
