@@ -52,6 +52,17 @@ class Settings(BaseSettings):
     gmaps_max_reviews_per_place: int = Field(default=50, ge=1, le=500)
     gmaps_delta_known_streak_cutoff: int = Field(default=5, ge=1)
 
+    # WhatsApp (canal conversacional que invoca los Agent Tools)
+    whatsapp_data_dir: Path = Path("data/whatsapp")
+    whatsapp_geo_repetitions: int = Field(default=2, ge=1, le=5)
+
+    # WhatsApp Cloud API de Meta
+    meta_wa_token: str | None = None  # token de acceso (temporal 24 h o de usuario del sistema)
+    meta_wa_phone_number_id: str | None = None
+    meta_wa_verify_token: str | None = None  # el mismo que se escribe al configurar el webhook
+    meta_app_secret: str | None = None  # si está, se valida la firma X-Hub-Signature-256
+    meta_graph_version: str = "v25.0"
+
     # Logs estructurados (JSONL)
     logs_dir: Path = Path("data/logs")
     log_level: str = "INFO"

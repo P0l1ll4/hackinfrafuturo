@@ -104,9 +104,7 @@ class InstagramService:
         self.storage = storage
         self.ttl_days = ttl_days if ttl_days is not None else settings.instagram_cache_ttl_days
         self.top_competitors = (
-            top_competitors
-            if top_competitors is not None
-            else settings.instagram_top_competitors
+            top_competitors if top_competitors is not None else settings.instagram_top_competitors
         )
         if self.top_competitors < 1 or self.top_competitors > MAX_TOP_COMPETITORS:
             raise ValueError(

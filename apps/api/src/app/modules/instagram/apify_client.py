@@ -102,8 +102,7 @@ class ApifyInstagramScraper:
         )
         if raw_top < 1 or raw_top > MAX_TOP_COMPETITORS:
             raise ValueError(
-                f"top_competitors debe estar entre 1 y {MAX_TOP_COMPETITORS} "
-                f"(recibido: {raw_top})."
+                f"top_competitors debe estar entre 1 y {MAX_TOP_COMPETITORS} (recibido: {raw_top})."
             )
         self.top_competitors = raw_top
 
@@ -137,9 +136,7 @@ class ApifyInstagramScraper:
             self._client = client
             return
 
-        token = (
-            api_token if api_token is not None else (settings.apify_api_token or "")
-        ).strip()
+        token = (api_token if api_token is not None else (settings.apify_api_token or "")).strip()
         if token in PLACEHOLDER_TOKENS:
             raise ApifyScraperError(
                 "APIFY_API_TOKEN no está configurado. Define un token válido en apps/api/.env."
@@ -213,9 +210,7 @@ class ApifyInstagramScraper:
                 f"El actor {actor_id} no devolvió un defaultDatasetId válido.",
                 actor_id=actor_id,
             )
-            raise ApifyScraperError(
-                f"El actor {actor_id} no devolvió un defaultDatasetId válido."
-            )
+            raise ApifyScraperError(f"El actor {actor_id} no devolvió un defaultDatasetId válido.")
 
         items = [
             item

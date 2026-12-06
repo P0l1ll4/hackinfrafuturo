@@ -16,6 +16,7 @@ from app.modules.gmaps.normalizer import (
     build_group_summary,
     build_place_benchmark,
     haversine_meters,
+    is_same_business,
     normalize_iso_utc,
     normalize_review,
     normalize_text,
@@ -301,13 +302,28 @@ class GmapsService:
                 for link in existing_links
                 if (p := self.storage.get_place(link.place_id)) is not None
             ]
+            # La pyme cliente pudo quedar guardada como competidor (en Maps tiene otro nombre).
+            if request.client_name:
+                own = next(
+                    (
+                        p
+                        for p in cached_places
+                        if is_same_business(request.client_name, p.name, request.pyme_type)
+                    ),
+                    None,
+                )
+                if own is not None:
+                    cached_places = [p for p in cached_places if p.place_id != own.place_id]
+                    if client.place_id != own.place_id:
+                        client = self.storage.upsert_client(
+                            client.model_copy(update={"place_id": own.place_id})
+                        )
 
             all_cached_fresh = (
                 not request.force_refresh
                 and len(cached_places) >= request.max_competitors
                 and all(
-                    self._is_place_fresh(p, now)
-                    for p in cached_places[: request.max_competitors]
+                    self._is_place_fresh(p, now) for p in cached_places[: request.max_competitors]
                 )
             )
 
@@ -342,7 +358,7 @@ class GmapsService:
                         (request.client_place_id and place.place_id == request.client_place_id)
                         or (
                             bool(norm_client_name)
-                            and normalize_text(place.name) == norm_client_name
+                            and is_same_business(norm_client_name, place.name, request.pyme_type)
                         )
                     )
                     if is_own and client_place is None:
@@ -589,8 +605,7 @@ class GmapsService:
                 if client.refresh_weekday != weekday:
                     continue
                 pids = [
-                    link.place_id
-                    for link in self.storage.list_client_competitors(client.client_id)
+                    link.place_id for link in self.storage.list_client_competitors(client.client_id)
                 ]
                 if client.place_id:
                     pids.append(client.place_id)
