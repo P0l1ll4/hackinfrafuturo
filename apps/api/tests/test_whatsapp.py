@@ -243,7 +243,8 @@ async def test_diagnosis_runs_maps_instagram_geo_in_order_and_advises(tmp_path: 
     assert bodies == [
         "⏳ Paso 2 de 3: revisando Instagram…",
         "⏳ Paso 3 de 3: revisando las IA (ChatGPT, Gemini…)…",
-        advice,
+        "Analicé tu ficha *Clínica Veterinaria Cerro Alegre*. "
+        f"Si no es tu negocio, mándame el link de Maps.\n\n{advice}",
     ]
     # El consejo se pidió con lo esencial de las 3 fuentes, en orden.
     advice_input = model.calls[-1][0][1]["content"]

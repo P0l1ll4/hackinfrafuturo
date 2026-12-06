@@ -478,6 +478,13 @@ class WhatsAppAgent:
             advice = ""
         if advice:
             _log("wa_advice_ready", f"Consejo generado ({len(advice)} caracteres)")
+            notices = [
+                n
+                for step in job.steps
+                if step.config and step.config.notice and step.tool_name in results
+                if (n := step.config.notice(results[step.tool_name]))
+            ]
+            advice = "\n\n".join([*notices, advice])
             return [advice], f"{memory_facts}\n\n[Consejo enviado]\n{advice}", facts
 
         logger.warning("El modelo no generó el consejo: se envía el detalle de cada paso")

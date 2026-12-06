@@ -8,7 +8,12 @@ from typing import Literal
 
 from rapidfuzz import fuzz
 
-from app.modules.gmaps.normalizer import is_matching_category, normalize_text
+from app.modules.gmaps.normalizer import (
+    CATEGORY_RULES,
+    is_matching_category,
+    normalize_text,
+    resolve_rubro_key,
+)
 from app.modules.gmaps.schemas import GmapsClientMatchResult, MatchCandidate, PlaceProfile
 
 CATEGORY_BONUS = 10.0
@@ -73,18 +78,21 @@ def score_candidate(
     place: PlaceProfile,
     *,
     pyme_type: str,
-    location: str,
+    location: str | None = None,
 ) -> float:
+    """Similitud del nombre + categoría (solo rubros con reglas) + dirección dada por el cliente."""
     score = name_similarity(
         clean_business_name(client_name, pyme_type),
         clean_business_name(place.name, pyme_type),
     )
-    if place.categories:
+    # Sin reglas para el rubro, la categoría de Maps no es confiable: no suma ni resta.
+    if place.categories and resolve_rubro_key(pyme_type) in CATEGORY_RULES:
         if is_matching_category(pyme_type, place.categories, place.name):
             score += CATEGORY_BONUS
         else:
             score -= CATEGORY_PENALTY
-    key = location_key(location)
+    # La ciudad no suma: la búsqueda ya está filtrada por ciudad.
+    key = location_key(location) if location else ""
     if key and place.address and key in normalize_text(place.address):
         score += PROXIMITY_BONUS
     return round(max(0.0, min(100.0, score)), 1)
@@ -95,7 +103,7 @@ def rank_candidates(
     places: Sequence[PlaceProfile],
     *,
     pyme_type: str,
-    location: str,
+    location: str | None = None,
 ) -> list[MatchCandidate]:
     candidates = [
         MatchCandidate(

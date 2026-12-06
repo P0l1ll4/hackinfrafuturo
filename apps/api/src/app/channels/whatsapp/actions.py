@@ -9,6 +9,7 @@ Todas las tools siguen el mismo estándar (`ToolConfig`):
 - `format_result`: mensajes de WhatsApp con el detalle, cuando se pide sola.
 - `needs_user`: si el resultado es una pregunta al cliente (ej. cuál es su ficha de Maps);
   el diagnóstico se corta ahí y se envía `format_result`.
+- `notice`: aviso opcional que se antepone, tal cual, al consejo del diagnóstico.
 
 El flujo principal es el diagnóstico (`DIAGNOSIS_TOOL`): corre `PIPELINE` en orden
 (Google Maps → Instagram → IA) y con los `digest` de cada una se escribe UN consejo simple.
@@ -44,6 +45,7 @@ class ToolConfig:
     digest: Callable[[Data], str]
     format_result: Callable[[Data], list[str]]
     needs_user: Callable[[Data], bool] = _never
+    notice: Callable[[Data], str | None] | None = None
 
 
 # ---------- Google Maps: competencia local ----------
@@ -69,6 +71,18 @@ GMAPS_CHOICE_RULE = (
 
 def gmaps_needs_user(data: Data) -> bool:
     return data.get("status") in GMAPS_QUESTION_STATUSES
+
+
+def gmaps_match_notice(data: Data) -> str | None:
+    """Aviso de qué ficha se analizó cuando la eligió el sistema o el cliente entre opciones."""
+    match = data.get("match") or {}
+    if match.get("method") not in {"search", "choice"}:
+        return None
+    address = f" ({match['address']})" if match.get("address") else ""
+    return (
+        f"Analicé tu ficha *{match.get('name')}*{address}. "
+        "Si no es tu negocio, mándame el link de Maps."
+    )
 
 
 def _gmaps_question(data: Data) -> list[str]:
@@ -149,14 +163,8 @@ def format_gmaps(data: Data) -> list[str]:
             f"({c['place'].get('reviews_count', 0)} reseñas)"
             for i, c in enumerate(top, start=1)
         ]
-    match = data.get("match") or {}
-    if match.get("method") in {"cache", "search"}:
-        address = f" ({match['address']})" if match.get("address") else ""
-        lines += [
-            "",
-            f"Usé la ficha *{match.get('name')}*{address}. "
-            "Si no es tu negocio, mándame el link de Maps.",
-        ]
+    if notice := gmaps_match_notice(data):
+        lines += ["", notice]
     return ["\n".join(lines)]
 
 
@@ -389,6 +397,7 @@ TOOL_CONFIGS: dict[str, ToolConfig] = {
         digest=digest_gmaps,
         format_result=format_gmaps,
         needs_user=gmaps_needs_user,
+        notice=gmaps_match_notice,
     ),
     "instagram_scrape_top_competitors": ToolConfig(
         label="Instagram",

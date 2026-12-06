@@ -178,38 +178,33 @@ class GmapsService:
         *,
         now: datetime,
         get_collector: Callable[[], GmapsApifyCollector],
-    ) -> tuple[MatchMethod, MatchCandidate]:
-        """Primero los locales ya guardados en la ciudad; si no alcanza, busca el nombre en Maps."""
+    ) -> MatchCandidate:
+        """Busca el nombre en Maps (una vez por cliente) y puntúa junto con la caché de la ciudad.
+
+        La caché solo suma candidatos y nunca decide sola: guarda competidores de otros
+        clientes y puede tener solo una de varias sucursales.
+        """
         name = request.client_name or ""
-        location = request.client_location or request.city
-        thresholds = {
-            "high": self.match_high,
-            "min_margin": self.match_min_margin,
-            "low": self.match_low,
-        }
         city_key = location_key(request.city)
         pool = {
             p.place_id: p
             for p in self.storage.list_places()
             if p.address and city_key in normalize_text(p.address)
         }
-        ranked = rank_candidates(
-            name, list(pool.values()), pyme_type=request.pyme_type, location=location
+        query = f"{name} {request.client_location or ''}".strip()
+        found = get_collector().search_places(
+            query=query, city=request.city, limit=NAME_SEARCH_LIMIT
         )
-        status, picked = decide_match(ranked, **thresholds)
-        method: MatchMethod = "cache"
-
-        if status != "ok":
-            query = f"{name} {request.client_location or ''}".strip()
-            found = get_collector().search_places(
-                query=query, city=request.city, limit=NAME_SEARCH_LIMIT
-            )
-            pool.update({p.place_id: self.storage.upsert_place(p) for p in found})
-            ranked = rank_candidates(
-                name, list(pool.values()), pyme_type=request.pyme_type, location=location
-            )
-            status, picked = decide_match(ranked, **thresholds)
-            method = "search"
+        pool.update({p.place_id: self.storage.upsert_place(p) for p in found})
+        ranked = rank_candidates(
+            name,
+            list(pool.values()),
+            pyme_type=request.pyme_type,
+            location=request.client_location,
+        )
+        status, picked = decide_match(
+            ranked, high=self.match_high, min_margin=self.match_min_margin, low=self.match_low
+        )
 
         if status == "ambiguous":
             raise self._not_confirmed(
@@ -223,7 +218,7 @@ class GmapsService:
                 [],
                 now,
             )
-        return method, picked[0]
+        return picked[0]
 
     def _resolve_client_place(
         self,
@@ -281,9 +276,8 @@ class GmapsService:
             method = "stored"
             place = self._place_by_id(client.place_id, get_collector)
         elif request.client_name:
-            method, candidate = self._match_by_name(
-                client, request, now=now, get_collector=get_collector
-            )
+            method = "search"
+            candidate = self._match_by_name(client, request, now=now, get_collector=get_collector)
             score = candidate.score
             place = self.storage.get_place(candidate.place_id)
         else:

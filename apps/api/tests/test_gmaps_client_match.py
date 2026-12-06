@@ -34,10 +34,10 @@ from app.modules.gmaps.matching import (
     rank_candidates,
     resolve_choice,
 )
-from app.modules.gmaps.schemas import GmapsAnalyzeRequest, PlaceProfile
+from app.modules.gmaps.schemas import Client, ClientCompetitor, GmapsAnalyzeRequest, PlaceProfile
 from app.modules.gmaps.service import GmapsService, get_gmaps_service
 from app.modules.gmaps.storage import GmapsStorage
-from tests.test_whatsapp import FakeSender, ScriptedModel
+from tests.test_whatsapp import FakeSender, ScriptedModel, say
 
 NOW = datetime(2026, 12, 6, 10, 0, 0, tzinfo=UTC)
 CITY = "Viña del Mar"
@@ -163,7 +163,12 @@ def _request(client_name: str | None = "Patitas", **extra: Any) -> GmapsAnalyzeR
     )
 
 
-def _rank(client_name: str, *places: dict[str, Any]) -> list[Any]:
+def _rank(
+    client_name: str,
+    *places: dict[str, Any],
+    pyme_type: str = "veterinaria",
+    location: str | None = None,
+) -> list[Any]:
     profiles = [
         PlaceProfile(
             place_id=p["placeId"],
@@ -173,7 +178,7 @@ def _rank(client_name: str, *places: dict[str, Any]) -> list[Any]:
         )
         for p in places
     ]
-    return rank_candidates(client_name, profiles, pyme_type="veterinaria", location=CITY)
+    return rank_candidates(client_name, profiles, pyme_type=pyme_type, location=location)
 
 
 # ---------- puntaje y decisión ----------
@@ -192,11 +197,32 @@ def test_partial_name_scores_100_and_is_picked() -> None:
         ("Patitas", "Veterinaria Patitas Felices"),
     ],
 )
-def test_single_longer_name_is_picked_with_96_8(client_name: str, maps_name: str) -> None:
-    # nombre: (token_set 100 + token_sort 63.6) / 2 = 81.8; +10 categoría veterinaria;
-    # +5 dirección en Viña del Mar = 96.8 >= 90 y sin segundo candidato: se elige directo.
+def test_single_longer_name_is_picked_with_91_8(client_name: str, maps_name: str) -> None:
+    # nombre: (token_set 100 + token_sort 63.6) / 2 = 81.8; +10 categoría veterinaria
+    # = 91.8 >= 90 y sin segundo candidato: se elige directo.
     ranked = _rank(client_name, _place("p", maps_name))
-    assert ranked[0].score == pytest.approx(96.8, abs=0.05)
+    assert ranked[0].score == pytest.approx(91.8, abs=0.05)
+    assert decide_match(ranked, **THRESHOLDS)[0] == "ok"
+
+
+def test_location_bonus_only_with_client_location() -> None:
+    place = _place(
+        "p", "Clínica Veterinaria Patitas Felices", address="Av. Libertad 1234, Viña del Mar"
+    )
+    assert _rank("patitas", place)[0].score == pytest.approx(91.8, abs=0.05)
+    assert _rank("patitas", place, location=CITY)[0].score == pytest.approx(96.8, abs=0.05)
+    assert _rank("patitas", place, location="Av. Libertad 1234")[0].score == pytest.approx(
+        96.8, abs=0.05
+    )
+    assert _rank("patitas", place, location="Av. Valparaíso 50")[0].score == pytest.approx(
+        91.8, abs=0.05
+    )
+
+
+def test_rubro_without_rules_has_neutral_category() -> None:
+    taller = _place("t", "Mecánica Don Pepe", ("Taller de reparación de automóviles",))
+    ranked = _rank("Mecánica Don Pepe", taller, pyme_type="taller mecánico")
+    assert ranked[0].score == 100.0
     assert decide_match(ranked, **THRESHOLDS)[0] == "ok"
 
 
@@ -213,7 +239,7 @@ def test_pet_shop_loses_by_category() -> None:
     ranked = _rank("Patitas", pet_shop, _place("p_vet", "Veterinaria Patitas"))
     status, picked = decide_match(ranked, **THRESHOLDS)
     assert status == "ok" and picked[0].place_id == "p_vet"
-    assert ranked[1].score == pytest.approx(70.4, abs=0.05)
+    assert ranked[1].score == pytest.approx(65.4, abs=0.05)
     # Solo, el pet shop no se elige directo: se le pregunta al cliente.
     assert decide_match(_rank("Patitas", pet_shop), **THRESHOLDS)[0] == "ambiguous"
 
@@ -325,6 +351,58 @@ async def test_two_branches_ask_and_produce_no_report(tmp_path: Path) -> None:
     assert client.place_id is None
     assert len(client.pending_candidates) == 2
     assert service.storage.list_jobs()[0].status == "skipped"
+
+
+async def test_cache_alone_never_decides_for_unconfirmed_client(tmp_path: Path) -> None:
+    # La caché tiene solo la sucursal de Reñaca, guardada como competidor de otro cliente.
+    fake = SearchAwareApify({"veterinaria": COMPETITORS, "patitas": BRANCHES})
+    service = _service(tmp_path, fake)
+    other = service.storage.upsert_client(
+        Client(name="Otra Vet", pyme_type="veterinaria", city=CITY, refresh_weekday=0)
+    )
+    renaca = next(p for p in BRANCHES if p["placeId"] == "place_renaca")
+    service.storage.upsert_place(
+        PlaceProfile(
+            place_id="place_renaca",
+            name=renaca["title"],
+            categories=renaca["categories"],
+            address=renaca["address"],
+        )
+    )
+    service.storage.upsert_client_competitors(
+        [ClientCompetitor(client_id=other.client_id, place_id="place_renaca")]
+    )
+
+    with pytest.raises(ClientNotConfirmedError) as info:
+        await service.analyze_competitors(_request("Patitas"))
+
+    assert fake.searches() == ["Patitas"]
+    assert info.value.result.status == "ambiguous"
+    assert {c.place_id for c in info.value.result.candidates} == {"place_renaca", "place_vina"}
+
+
+async def test_name_search_places_never_become_competitors(tmp_path: Path) -> None:
+    pet_shop = _place("place_petshop", "Patitas Pet Shop", ("Tienda de mascotas",))
+    fake = SearchAwareApify(
+        {
+            "veterinaria": [pet_shop, *COMPETITORS],
+            "patitas": [_place("place_patitas", "Veterinaria Patitas"), pet_shop],
+            "bigotes": [_place("place_bigotes", "Veterinaria Bigotes")],
+        }
+    )
+    service = _service(tmp_path, fake)
+    for name in ("Patitas", "Bigotes", "Patitas", "Bigotes"):
+        res = await service.analyze_competitors(_request(name))
+        assert "place_petshop" not in {c.place.place_id for c in res.competitors}
+
+    assert service.storage.get_place("place_petshop") is not None
+    linked = {
+        link.place_id
+        for client in service.storage.list_clients()
+        for link in service.storage.list_client_competitors(client.client_id)
+    }
+    assert "place_petshop" not in linked
+    assert linked <= {"place_comp_a", "place_comp_b", "place_patitas", "place_bigotes"}
 
 
 async def test_choice_uses_pending_candidates_until_they_expire(tmp_path: Path) -> None:
@@ -508,19 +586,20 @@ def test_format_gmaps_question_and_match_note() -> None:
     assert "1. *Veterinaria Patitas Reñaca* — Av. Borgoño 1 (4.6⭐)" in question
     assert "2. *Veterinaria Patitas Viña* (4.2⭐)" in question
 
-    report = format_gmaps(
-        {
-            "status": "ok",
-            "match": {
-                "name": "Veterinaria Patitas",
-                "address": "Av. Libertad 1",
-                "method": "search",
-            },
-            "summary": {"total_competitors": 1, "pyme_type": "veterinaria", "city": CITY},
-        }
-    )[0]
-    assert "Usé la ficha *Veterinaria Patitas* (Av. Libertad 1)" in report
-    assert "mándame el link de Maps" in report
+    notice = "Analicé tu ficha *Veterinaria Patitas* (Av. Libertad 1). Si no es tu negocio, mándame el link de Maps."
+    for method, shown in (("search", True), ("choice", True), ("link", False), ("stored", False)):
+        report = format_gmaps(
+            {
+                "status": "ok",
+                "match": {
+                    "name": "Veterinaria Patitas",
+                    "address": "Av. Libertad 1",
+                    "method": method,
+                },
+                "summary": {"total_competitors": 1, "pyme_type": "veterinaria", "city": CITY},
+            }
+        )[0]
+        assert (notice in report) is shown, method
 
 
 class _SpyInput(BaseModel):
@@ -568,3 +647,45 @@ async def test_diagnosis_stops_and_asks_when_business_is_ambiguous(tmp_path: Pat
     saved = await agent.sessions.get(phone)
     assert not saved.is_busy()
     assert saved.last_diagnosis is None
+
+
+async def _run_diagnosis(tmp_path: Path, service: GmapsService, model: ScriptedModel) -> list[str]:
+    registry = ToolRegistry()
+    registry.register(GmapsCompetitorsTool(service=service))
+    agent = WhatsAppAgent(SessionStore(tmp_path / "wa"), registry, model)
+    phone = "56922222222"
+    session = await agent.sessions.save(
+        Session(phone=phone, business="Patitas", category="veterinaria", city=CITY)
+    )
+    job = Job([agent._step("gmaps_analyze_competitors", {}, session)], advise=True)
+    sender = FakeSender()
+    await agent.run_job(phone, job, sender)
+    return [body for _, body in sender.sent]
+
+
+ADVICE = "Tu negocio va bien. *3 cosas para hacer esta semana:* ..."
+
+
+async def test_diagnosis_starts_with_match_notice_when_found_by_search(tmp_path: Path) -> None:
+    fake = SearchAwareApify(
+        {"veterinaria": COMPETITORS, "patitas": [_place("place_patitas", "Veterinaria Patitas")]}
+    )
+    bodies = await _run_diagnosis(tmp_path, _service(tmp_path, fake), ScriptedModel(say(ADVICE)))
+
+    assert bodies == [
+        "Analicé tu ficha *Veterinaria Patitas* (Viña del Mar, Valparaíso). "
+        f"Si no es tu negocio, mándame el link de Maps.\n\n{ADVICE}"
+    ]
+
+
+async def test_diagnosis_has_no_notice_with_stored_place(tmp_path: Path) -> None:
+    fake = SearchAwareApify(
+        {"veterinaria": COMPETITORS, "patitas": [_place("place_patitas", "Veterinaria Patitas")]}
+    )
+    service = _service(tmp_path, fake)
+    await service.analyze_competitors(_request("Patitas"))
+
+    bodies = await _run_diagnosis(tmp_path, service, ScriptedModel(say(ADVICE)))
+
+    assert bodies == [ADVICE]
+    assert fake.searches().count("Patitas") == 1

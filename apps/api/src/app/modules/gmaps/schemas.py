@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 
 JobType = Literal["discovery", "reviews_backfill", "reviews_delta", "manual_refresh"]
 JobStatus = Literal["queued", "running", "completed", "failed", "skipped"]
-MatchMethod = Literal["link", "place_id", "choice", "stored", "cache", "search"]
+MatchMethod = Literal["link", "place_id", "choice", "stored", "search"]
 
 
 def new_id() -> str:
