@@ -1,8 +1,9 @@
-"""Configuración leída de variables de entorno / .env."""
+"""Configuración centralizada leída de variables de entorno / `.env`."""
 
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,10 +28,24 @@ class Settings(BaseSettings):
     tavily_api_key: str | None = None
 
     # GEO
-    geo_data_dir: Path = Path("data")
+    geo_data_dir: Path = Path("data/geo")
     geo_concurrency: int = 3
     geo_max_queries_per_round: int = 40  # protege la cuota gratis (Tavily: 1.000/mes)
     geo_max_sources: int = 8  # fuentes más citadas que se leen y analizan por ronda
+
+    # Instagram (Scraping automático Top 3 + Cache-Aside 30 días)
+    apify_api_token: str | None = None
+    instagram_data_dir: Path = Path("data/instagram")
+    instagram_cache_ttl_days: int = Field(default=30, ge=1)
+    instagram_top_competitors: int = Field(default=3, ge=1, le=3)
+    instagram_discovery_search_limit: int = Field(default=15, ge=3)
+    instagram_discovery_min_profiles: int = Field(default=1, ge=1)
+    instagram_discovery_cutoff_seconds: float = Field(default=30.0, gt=0)
+    instagram_max_posts_per_profile: int = Field(default=10, ge=1)
+
+    # Logs estructurados (JSONL)
+    logs_dir: Path = Path("data/logs")
+    log_level: str = "INFO"
 
 
 @lru_cache

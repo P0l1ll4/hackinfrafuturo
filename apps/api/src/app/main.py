@@ -6,14 +6,20 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import get_settings
+from app.core.logging import configure_logging
 from app.modules.geo.service import fail_interrupted_rounds
 from app.modules.geo.store import get_store
+from app.modules.instagram.service import fail_interrupted_scrapes
+from app.modules.instagram.storage import get_instagram_storage
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    # Las rondas corren en segundo plano: si el servidor se reinició, quedaron a medias.
+    settings = get_settings()
+    configure_logging(settings.logs_dir, level=settings.log_level)
+    # Si el servidor se reinició con tareas en segundo plano a medias, se marcan como fallidas.
     await fail_interrupted_rounds(get_store())
+    await fail_interrupted_scrapes(get_instagram_storage())
     yield
 
 

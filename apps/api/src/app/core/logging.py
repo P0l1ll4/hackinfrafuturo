@@ -1,12 +1,12 @@
-"""Logging estructurado (JSONL en disco + stderr) para diagnóstico y manejo de errores del worker."""
+"""Logging estructurado compartido (JSONL en disco + stderr) para todos los módulos y tools."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
-import os
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -20,7 +20,7 @@ class JsonLineFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         payload: dict[str, Any] = {
-            "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).strftime(
+            "timestamp": datetime.fromtimestamp(record.created, tz=UTC).strftime(
                 "%Y-%m-%dT%H:%M:%S.%fZ"
             ),
             "level": record.levelname,
@@ -47,53 +47,46 @@ class JsonLineFormatter(logging.Formatter):
 def _close_and_clear_handlers(target_logger: logging.Logger) -> None:
     for handler in list(target_logger.handlers):
         target_logger.removeHandler(handler)
-        try:
+        with contextlib.suppress(Exception):
             handler.close()
-        except Exception:
-            pass
 
 
-def configure_worker_logging(
-    data_dir: Path,
+def configure_logging(
+    logs_dir: Path,
     *,
-    level: str | None = None,
+    level: str = "INFO",
     emit_stderr: bool = True,
 ) -> Path:
-    """Configura logs persistentes en `data/logs/worker.log` y `data/logs/errors.log`."""
-    logs_dir = data_dir / "logs"
+    """Configura logs persistentes en `logs_dir/app.log` y `logs_dir/errors.log`."""
     logs_dir.mkdir(parents=True, exist_ok=True)
+    resolved_level = getattr(logging, level.strip().upper(), logging.INFO)
 
-    resolved_level_name = (level or os.getenv("LOG_LEVEL", "INFO")).strip().upper()
-    resolved_level = getattr(logging, resolved_level_name, logging.INFO)
-
-    worker_logger = logging.getLogger("worker")
-    worker_logger.setLevel(resolved_level)
-    worker_logger.propagate = False
-    _close_and_clear_handlers(worker_logger)
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(resolved_level)
+    app_logger.propagate = False
+    _close_and_clear_handlers(app_logger)
 
     json_formatter = JsonLineFormatter()
 
-    worker_log_file = logs_dir / "worker.log"
-    worker_file_handler = RotatingFileHandler(
-        worker_log_file,
+    app_handler = RotatingFileHandler(
+        logs_dir / "app.log",
         maxBytes=MAX_LOG_BYTES,
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
-    worker_file_handler.setLevel(resolved_level)
-    worker_file_handler.setFormatter(json_formatter)
-    worker_logger.addHandler(worker_file_handler)
+    app_handler.setLevel(resolved_level)
+    app_handler.setFormatter(json_formatter)
+    app_logger.addHandler(app_handler)
 
-    errors_log_file = logs_dir / "errors.log"
-    error_file_handler = RotatingFileHandler(
-        errors_log_file,
+    errors_handler = RotatingFileHandler(
+        logs_dir / "errors.log",
         maxBytes=MAX_LOG_BYTES,
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
-    error_file_handler.setLevel(logging.WARNING)
-    error_file_handler.setFormatter(json_formatter)
-    worker_logger.addHandler(error_file_handler)
+    errors_handler.setLevel(logging.WARNING)
+    errors_handler.setFormatter(json_formatter)
+    app_logger.addHandler(errors_handler)
 
     if emit_stderr:
         stderr_handler = logging.StreamHandler(sys.stderr)
@@ -101,7 +94,7 @@ def configure_worker_logging(
         stderr_handler.setFormatter(
             logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
         )
-        worker_logger.addHandler(stderr_handler)
+        app_logger.addHandler(stderr_handler)
 
     return logs_dir
 

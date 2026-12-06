@@ -11,7 +11,7 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 
-# Datos GEO (JSON locales)
+# Datos locales de módulos y logs (GEO, Instagram y JSONL logs)
 apps/api/data/
 
 # Node

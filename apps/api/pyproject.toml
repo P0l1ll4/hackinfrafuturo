@@ -10,6 +10,7 @@ dependencies = [
   "openai>=1.55",
   "google-genai>=1.0",
   "httpx>=0.27",
+  "apify-client>=1.8.0",
 ]
 
 [dependency-groups]

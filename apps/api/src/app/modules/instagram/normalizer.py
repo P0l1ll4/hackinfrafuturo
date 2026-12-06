@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from datetime import datetime, timezone
-from typing import Any, Literal, Mapping
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any
+
+from app.modules.instagram.schemas import PostType
 
 SCHEMA_VERSION = "1.0"
-PostType = Literal["reel", "carousel", "image"]
 VALID_POST_TYPES: frozenset[str] = frozenset({"reel", "carousel", "image"})
 REEL_ACTOR_ID = "apify/instagram-reel-scraper"
 POST_ACTOR_ID = "apify/instagram-scraper"
@@ -25,20 +27,13 @@ _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
 
 def slugify(value: str) -> str:
-    """Normaliza un texto a minúsculas, sin tildes y con guiones bajos.
-
-    Ejemplo:
-        "Viña del Mar" -> "vina_del_mar"
-        "Santiago" -> "santiago"
-    """
+    """Normaliza un texto a minúsculas, sin tildes y con guiones bajos."""
     if not isinstance(value, str):
         raise ValueError("El valor a slugificar debe ser una cadena de texto.")
 
     trimmed = value.strip().lower()
     decomposed = unicodedata.normalize("NFKD", trimmed)
-    without_accents = "".join(
-        ch for ch in decomposed if unicodedata.category(ch) != "Mn"
-    )
+    without_accents = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
     slug = _NON_ALNUM_RE.sub("_", without_accents).strip("_")
     if not slug:
         raise ValueError(f"No se pudo generar un slug válido para: {value!r}")
@@ -94,12 +89,11 @@ def _first_present(raw_item: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
 
 def normalize_post_type(raw_item: Mapping[str, Any], source_actor: str) -> PostType:
     """Mapea estrictamente tipos de Instagram a 'reel', 'carousel' o 'image'."""
-    raw_type = str(
-        raw_item.get("type")
-        or raw_item.get("__typename")
-        or raw_item.get("mediaType")
-        or ""
-    ).strip().lower()
+    raw_type = (
+        str(raw_item.get("type") or raw_item.get("__typename") or raw_item.get("mediaType") or "")
+        .strip()
+        .lower()
+    )
     product_type = str(raw_item.get("productType") or "").strip().lower()
 
     if (
@@ -119,10 +113,7 @@ def normalize_post_type(raw_item: Mapping[str, Any], source_actor: str) -> PostT
     return "image"
 
 
-def normalize_timestamp(
-    value: Any,
-    fallback: datetime | None = None,
-) -> str:
+def normalize_timestamp(value: Any, fallback: datetime | None = None) -> str:
     """Estandariza fechas (ISO, Unix s/ms, datetime) a ISO-8601 UTC (`...Z`)."""
     dt: datetime | None = None
 
@@ -132,14 +123,14 @@ def normalize_timestamp(
         epoch = float(value)
         if epoch > 1e11:
             epoch /= 1000.0
-        dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+        dt = datetime.fromtimestamp(epoch, tz=UTC)
     elif isinstance(value, str) and value.strip():
         text = value.strip()
         if text.isdigit():
             epoch = float(text)
             if epoch > 1e11:
                 epoch /= 1000.0
-            dt = datetime.fromtimestamp(epoch, tz=timezone.utc)
+            dt = datetime.fromtimestamp(epoch, tz=UTC)
         else:
             iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
             try:
@@ -148,13 +139,9 @@ def normalize_timestamp(
                 dt = None
 
     if dt is None:
-        dt = fallback or datetime.now(timezone.utc)
+        dt = fallback or datetime.now(UTC)
 
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-
+    dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -216,8 +203,7 @@ def clean_caption(raw_item: Mapping[str, Any]) -> str:
         raw_caption = raw_caption.get("text")
     if not isinstance(raw_caption, str):
         return ""
-    cleaned = raw_caption.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "")
-    return cleaned.strip()
+    return raw_caption.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", "").strip()
 
 
 def extract_hashtags(raw_item: Mapping[str, Any], caption: str) -> list[str]:
@@ -225,9 +211,7 @@ def extract_hashtags(raw_item: Mapping[str, Any], caption: str) -> list[str]:
     candidates: list[str] = []
     raw_hashtags = raw_item.get("hashtags")
     if isinstance(raw_hashtags, list):
-        for tag in raw_hashtags:
-            if isinstance(tag, str):
-                candidates.append(tag)
+        candidates.extend(tag for tag in raw_hashtags if isinstance(tag, str))
 
     if not candidates and caption:
         candidates.extend(_HASHTAG_RE.findall(caption))
@@ -251,9 +235,7 @@ def compute_ratios(likes: int, comments: int, shares: int, views: int) -> tuple[
 
 def normalize_metrics(raw_item: Mapping[str, Any]) -> dict[str, int | float]:
     """Genera el objeto `metrics` sin ningún campo null/None."""
-    likes = safe_non_negative_int(
-        _first_present(raw_item, ("likesCount", "likes", "likeCount"))
-    )
+    likes = safe_non_negative_int(_first_present(raw_item, ("likesCount", "likes", "likeCount")))
     comments = safe_non_negative_int(
         _first_present(raw_item, ("commentsCount", "comments", "commentCount"))
     )
@@ -266,14 +248,7 @@ def normalize_metrics(raw_item: Mapping[str, Any]) -> dict[str, int | float]:
     views = safe_non_negative_int(
         _first_present(
             raw_item,
-            (
-                "videoPlayCount",
-                "viewsCount",
-                "playCount",
-                "videoViewCount",
-                "views",
-                "viewCount",
-            ),
+            ("videoPlayCount", "viewsCount", "playCount", "videoViewCount", "views", "viewCount"),
         )
     )
     comment_to_like_ratio, share_rate = compute_ratios(likes, comments, shares, views)
@@ -340,18 +315,11 @@ def merge_normalized_posts(
         else str(existing["source_actor"])
     )
     post_type: PostType = (
-        "reel"
-        if "reel" in (existing["type"], incoming["type"])
-        else existing["type"]
+        "reel" if "reel" in (existing["type"], incoming["type"]) else existing["type"]
     )
 
     caption = str(existing["caption"] or incoming["caption"])
-    merged_hashtags: list[str] = []
-    seen_tags: set[str] = set()
-    for tag in list(existing["hashtags"]) + list(incoming["hashtags"]):
-        if tag not in seen_tags:
-            seen_tags.add(tag)
-            merged_hashtags.append(tag)
+    merged_hashtags = list(dict.fromkeys([*existing["hashtags"], *incoming["hashtags"]]))
 
     return {
         "source_actor": source_actor,
@@ -361,9 +329,7 @@ def merge_normalized_posts(
         "published_at": str(existing["published_at"] or incoming["published_at"]),
         "caption": caption,
         "hashtags": merged_hashtags,
-        "local_media_path": str(
-            existing["local_media_path"] or incoming["local_media_path"]
-        ),
+        "local_media_path": str(existing["local_media_path"] or incoming["local_media_path"]),
         "metrics": {
             "likes": likes,
             "comments": comments,
@@ -412,7 +378,7 @@ def build_dataset(
         "metadata": {
             "pyme_type": slug_pyme,
             "city": slug_city,
-            "generated_at": normalize_timestamp(generated_at or datetime.now(timezone.utc)),
+            "generated_at": normalize_timestamp(generated_at or datetime.now(UTC)),
             "total_businesses": len(businesses),
             "total_posts": total_posts,
         },
@@ -426,7 +392,8 @@ def validate_dataset_v1(dataset: Mapping[str, Any]) -> None:
     """Valida estrictamente que un dataset cumpla con el esquema JSON v1.0."""
     if dataset.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(
-            f"schema_version inválido: esperado {SCHEMA_VERSION!r}, recibido {dataset.get('schema_version')!r}"
+            f"schema_version inválido: esperado {SCHEMA_VERSION!r}, "
+            f"recibido {dataset.get('schema_version')!r}"
         )
 
     metadata = dataset.get("metadata")
@@ -480,7 +447,12 @@ def validate_dataset_v1(dataset: Mapping[str, Any]) -> None:
         if not isinstance(business.get("is_user_owned"), bool):
             raise ValueError("business.is_user_owned debe ser booleano.")
         followers = business.get("followers_count", 0)
-        if followers is None or isinstance(followers, bool) or not isinstance(followers, int) or followers < 0:
+        if (
+            followers is None
+            or isinstance(followers, bool)
+            or not isinstance(followers, int)
+            or followers < 0
+        ):
             raise ValueError(f"business.followers_count debe ser int >= 0, recibido {followers!r}")
 
         posts = business.get("posts")
@@ -517,7 +489,12 @@ def validate_dataset_v1(dataset: Mapping[str, Any]) -> None:
 
             for float_key in ("comment_to_like_ratio", "share_rate"):
                 val = metrics[float_key]
-                if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or val < 0:
+                if (
+                    val is None
+                    or isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or val < 0
+                ):
                     raise ValueError(f"metrics.{float_key} debe ser float >= 0, recibido {val!r}")
 
     if metadata.get("total_posts") != counted_posts:

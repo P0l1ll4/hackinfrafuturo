@@ -2,28 +2,33 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
-import os
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Mapping, Sequence
+from datetime import timedelta
+from typing import Any
 
 from apify_client import ApifyClient
 
-from worker.logger import log_event
-from worker.normalizer import (
+from app.core.config import get_settings
+from app.core.logging import log_event
+from app.modules.instagram.normalizer import (
     POST_ACTOR_ID,
     REEL_ACTOR_ID,
     normalize_handle,
     safe_non_negative_int,
 )
+from app.modules.instagram.schemas import ScrapeMode
 
-logger = logging.getLogger("worker.apify")
+logger = logging.getLogger("app.modules.instagram.apify")
 
-ScrapeMode = Literal["both", "posts", "reels"]
 SEARCH_ACTOR_ID = "apify/instagram-search-scraper"
 PROFILE_ACTOR_ID = "apify/instagram-profile-scraper"
 MAX_TOP_COMPETITORS = 3
+DEFAULT_DISCOVERY_POLL_INTERVAL_SECONDS = 2.0
+DEFAULT_SEARCH_HARD_TIMEOUT_SECONDS = 120
 PLACEHOLDER_TOKENS = frozenset({"", "tu_token_aqui", "your_token_here"})
 
 
@@ -68,13 +73,7 @@ def _extract_account_name(raw_item: Mapping[str, Any], fallback_handle: str) -> 
 
 
 class ApifyInstagramScraper:
-    """Encapsula llamadas a Apify aplicando descubrimiento Top 3 y reglas de ahorro.
-
-    Reglas de ahorro:
-    - Descubrimiento limitado a `DISCOVERY_SEARCH_LIMIT` candidatos y ranking estricto Top 3.
-    - `resultsLimit` acotado por perfil (por defecto 10, `MAX_POSTS_PER_PROFILE`).
-    - No extrae comentarios (`resultsType="posts"` solo retorna `commentsCount`).
-    """
+    """Encapsula llamadas a Apify aplicando descubrimiento Top 3, corte anticipado y ahorro."""
 
     def __init__(
         self,
@@ -83,56 +82,76 @@ class ApifyInstagramScraper:
         max_posts_per_profile: int | None = None,
         top_competitors: int | None = None,
         discovery_search_limit: int | None = None,
+        discovery_min_profiles: int | None = None,
+        discovery_cutoff_seconds: float | None = None,
+        discovery_poll_interval_seconds: float = DEFAULT_DISCOVERY_POLL_INTERVAL_SECONDS,
         client: Any | None = None,
     ) -> None:
+        settings = get_settings()
+
         self.max_posts_per_profile = (
             max_posts_per_profile
             if max_posts_per_profile is not None
-            else int(os.getenv("MAX_POSTS_PER_PROFILE", "10"))
+            else settings.instagram_max_posts_per_profile
         )
         if self.max_posts_per_profile < 1:
             raise ValueError("max_posts_per_profile debe ser mayor o igual a 1.")
 
         raw_top = (
-            top_competitors
-            if top_competitors is not None
-            else int(os.getenv("TOP_COMPETITORS", str(MAX_TOP_COMPETITORS)))
+            top_competitors if top_competitors is not None else settings.instagram_top_competitors
         )
         if raw_top < 1 or raw_top > MAX_TOP_COMPETITORS:
             raise ValueError(
-                f"top_competitors debe estar entre 1 y {MAX_TOP_COMPETITORS} (recibido: {raw_top})."
+                f"top_competitors debe estar entre 1 y {MAX_TOP_COMPETITORS} "
+                f"(recibido: {raw_top})."
             )
         self.top_competitors = raw_top
 
         self.discovery_search_limit = (
             discovery_search_limit
             if discovery_search_limit is not None
-            else int(os.getenv("DISCOVERY_SEARCH_LIMIT", "15"))
+            else settings.instagram_discovery_search_limit
         )
         if self.discovery_search_limit < self.top_competitors:
-            raise ValueError(
-                "discovery_search_limit debe ser mayor o igual a top_competitors."
-            )
+            raise ValueError("discovery_search_limit debe ser mayor o igual a top_competitors.")
+
+        self.discovery_min_profiles = (
+            discovery_min_profiles
+            if discovery_min_profiles is not None
+            else settings.instagram_discovery_min_profiles
+        )
+        if self.discovery_min_profiles < 1:
+            raise ValueError("discovery_min_profiles debe ser mayor o igual a 1.")
+
+        self.discovery_cutoff_seconds = (
+            discovery_cutoff_seconds
+            if discovery_cutoff_seconds is not None
+            else settings.instagram_discovery_cutoff_seconds
+        )
+        if self.discovery_cutoff_seconds <= 0:
+            raise ValueError("discovery_cutoff_seconds debe ser mayor a 0.")
+
+        self.discovery_poll_interval_seconds = max(0.01, discovery_poll_interval_seconds)
 
         if client is not None:
             self._client = client
             return
 
         token = (
-            api_token if api_token is not None else os.getenv("APIFY_API_TOKEN", "")
+            api_token if api_token is not None else (settings.apify_api_token or "")
         ).strip()
         if token in PLACEHOLDER_TOKENS:
             raise ApifyScraperError(
-                "APIFY_API_TOKEN no está configurado. Define un token válido en .env antes de ejecutar el scraper."
+                "APIFY_API_TOKEN no está configurado. Define un token válido en apps/api/.env."
             )
         self._client = ApifyClient(token)
 
     @staticmethod
     def _extract_run_field(run: Any, snake_name: str, camel_name: str) -> Any:
-        """Compatibilidad entre apify-client v3 (Pydantic Run) y dicts (v1/v2 o mocks)."""
         if isinstance(run, dict):
-            return run.get(camel_name) or run.get(snake_name)
-        return getattr(run, snake_name, None) or getattr(run, camel_name, None)
+            return run.get(camel_name) if camel_name in run else run.get(snake_name)
+        val = getattr(run, snake_name, None)
+        return val if val is not None else getattr(run, camel_name, None)
 
     def _run_actor(self, actor_id: str, run_input: dict[str, Any]) -> list[dict[str, Any]]:
         started = time.monotonic()
@@ -157,9 +176,7 @@ class ApifyInstagramScraper:
                 actor_id=actor_id,
                 duration_ms=duration_ms,
             )
-            raise ApifyScraperError(
-                f"Fallo al invocar el actor {actor_id}: {exc}"
-            ) from exc
+            raise ApifyScraperError(f"Fallo al invocar el actor {actor_id}: {exc}") from exc
 
         if run is None:
             log_event(
@@ -200,10 +217,11 @@ class ApifyInstagramScraper:
                 f"El actor {actor_id} no devolvió un defaultDatasetId válido."
             )
 
-        items: list[dict[str, Any]] = []
-        for item in self._client.dataset(str(dataset_id)).iterate_items():
-            if isinstance(item, dict):
-                items.append(item)
+        items = [
+            item
+            for item in self._client.dataset(str(dataset_id)).iterate_items()
+            if isinstance(item, dict)
+        ]
 
         duration_ms = round((time.monotonic() - started) * 1000, 2)
         log_event(
@@ -217,6 +235,200 @@ class ApifyInstagramScraper:
         )
         return items
 
+    def _dataset_item_count(self, dataset_id: str) -> int:
+        dataset_client = self._client.dataset(dataset_id)
+        if not hasattr(dataset_client, "get"):
+            return 0
+        try:
+            info = dataset_client.get()
+        except Exception:
+            return 0
+        if info is None:
+            return 0
+        clean_count = self._extract_run_field(info, "clean_item_count", "cleanItemCount")
+        raw_count = self._extract_run_field(info, "item_count", "itemCount")
+        return max(safe_non_negative_int(clean_count), safe_non_negative_int(raw_count))
+
+    def _abort_run_gracefully(self, run_id: str) -> None:
+        run_client = self._client.run(run_id)
+        try:
+            run_client.abort(gracefully=True)
+        except Exception:
+            with contextlib.suppress(Exception):
+                run_client.abort()
+        if hasattr(run_client, "wait_for_finish"):
+            with contextlib.suppress(Exception):
+                run_client.wait_for_finish(wait_duration=timedelta(seconds=10))
+
+    def _run_search_actor_with_cutoff(
+        self,
+        run_input: dict[str, Any],
+        *,
+        search_limit: int,
+    ) -> list[dict[str, Any]]:
+        """Ejecuta `apify/instagram-search-scraper` con corte anticipado tras timer de 30s.
+
+        Si el actor ya encontró >= `discovery_min_profiles` perfiles pero aún no alcanza
+        `search_limit` (ej. 15), inicia un timer de `discovery_cutoff_seconds` (30s).
+        Si al vencer ese timer sigue sin llegar a `search_limit`, aborta el actor de forma
+        controlada (`gracefully=True`) y continúa con los perfiles ya recolectados.
+        """
+        actor_client = self._client.actor(SEARCH_ACTOR_ID)
+        if not hasattr(actor_client, "start") or not hasattr(self._client, "run"):
+            return self._run_actor(SEARCH_ACTOR_ID, run_input)
+
+        started = time.monotonic()
+        log_event(
+            logger,
+            logging.INFO,
+            "apify_actor_started",
+            f"Ejecutando actor de Apify {SEARCH_ACTOR_ID} "
+            f"(corte anticipado {self.discovery_cutoff_seconds:.0f}s desde "
+            f"{self.discovery_min_profiles} perfiles)",
+            actor_id=SEARCH_ACTOR_ID,
+            run_input_keys=sorted(run_input.keys()),
+            search_limit=search_limit,
+            discovery_min_profiles=self.discovery_min_profiles,
+            discovery_cutoff_seconds=self.discovery_cutoff_seconds,
+        )
+
+        try:
+            run = actor_client.start(
+                run_input=run_input,
+                run_timeout=timedelta(seconds=DEFAULT_SEARCH_HARD_TIMEOUT_SECONDS),
+            )
+        except Exception as exc:
+            duration_ms = round((time.monotonic() - started) * 1000, 2)
+            log_event(
+                logger,
+                logging.ERROR,
+                "apify_actor_failed",
+                f"Fallo al iniciar el actor {SEARCH_ACTOR_ID}: {exc}",
+                exc_info=True,
+                actor_id=SEARCH_ACTOR_ID,
+                duration_ms=duration_ms,
+            )
+            raise ApifyScraperError(f"Fallo al iniciar el actor {SEARCH_ACTOR_ID}: {exc}") from exc
+
+        run_id = self._extract_run_field(run, "id", "id")
+        dataset_id = self._extract_run_field(run, "default_dataset_id", "defaultDatasetId")
+        if not run_id or not dataset_id:
+            raise ApifyScraperError(
+                f"El actor {SEARCH_ACTOR_ID} no devolvió id/defaultDatasetId válidos."
+            )
+
+        cutoff_timer_started_at: float | None = None
+        last_seen_count = 0
+        aborted_early = False
+
+        while True:
+            current_run = self._client.run(str(run_id)).get()
+            status = str(self._extract_run_field(current_run, "status", "status") or "").upper()
+            item_count = self._dataset_item_count(str(dataset_id))
+
+            if item_count > last_seen_count:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "discovery_progress",
+                    f"Descubrimiento en progreso: {item_count}/{search_limit} perfiles encontrados",
+                    actor_id=SEARCH_ACTOR_ID,
+                    run_id=str(run_id),
+                    found_profiles=item_count,
+                    search_limit=search_limit,
+                )
+                last_seen_count = item_count
+
+            if status == "SUCCEEDED":
+                break
+
+            if status in {"FAILED", "TIMED-OUT", "ABORTED"}:
+                if item_count > 0 and status in {"TIMED-OUT", "ABORTED"}:
+                    log_event(
+                        logger,
+                        logging.WARNING,
+                        "discovery_partial_after_status",
+                        f"Actor {SEARCH_ACTOR_ID} terminó con estado {status} "
+                        f"con {item_count} perfiles parciales; se continúa con esos resultados.",
+                        actor_id=SEARCH_ACTOR_ID,
+                        run_id=str(run_id),
+                        actor_status=status,
+                        found_profiles=item_count,
+                    )
+                    break
+
+                status_msg = self._extract_run_field(current_run, "status_message", "statusMessage")
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "apify_actor_non_succeeded",
+                    f"El actor {SEARCH_ACTOR_ID} terminó con estado {status}",
+                    actor_id=SEARCH_ACTOR_ID,
+                    actor_status=status,
+                    status_message=status_msg,
+                )
+                raise ApifyScraperError(
+                    f"El actor {SEARCH_ACTOR_ID} terminó con estado {status}: "
+                    f"{status_msg or 'sin detalle'}"
+                )
+
+            if self.discovery_min_profiles <= item_count < search_limit:
+                if cutoff_timer_started_at is None:
+                    cutoff_timer_started_at = time.monotonic()
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "discovery_cutoff_timer_started",
+                        f"Se encontraron {item_count}/{search_limit} perfiles; "
+                        f"iniciando timer de corte de {self.discovery_cutoff_seconds:.0f}s.",
+                        actor_id=SEARCH_ACTOR_ID,
+                        run_id=str(run_id),
+                        found_profiles=item_count,
+                        search_limit=search_limit,
+                        cutoff_seconds=self.discovery_cutoff_seconds,
+                    )
+                else:
+                    elapsed_cutoff = time.monotonic() - cutoff_timer_started_at
+                    if elapsed_cutoff >= self.discovery_cutoff_seconds:
+                        log_event(
+                            logger,
+                            logging.WARNING,
+                            "discovery_early_cutoff_triggered",
+                            f"Corte anticipado tras {elapsed_cutoff:.1f}s con "
+                            f"{item_count}/{search_limit} perfiles encontrados. "
+                            "Deteniendo búsqueda para continuar con el ranking Top 3.",
+                            actor_id=SEARCH_ACTOR_ID,
+                            run_id=str(run_id),
+                            found_profiles=item_count,
+                            search_limit=search_limit,
+                            elapsed_cutoff_seconds=round(elapsed_cutoff, 2),
+                        )
+                        self._abort_run_gracefully(str(run_id))
+                        aborted_early = True
+                        break
+
+            time.sleep(self.discovery_poll_interval_seconds)
+
+        items = [
+            item
+            for item in self._client.dataset(str(dataset_id)).iterate_items()
+            if isinstance(item, dict)
+        ]
+
+        duration_ms = round((time.monotonic() - started) * 1000, 2)
+        log_event(
+            logger,
+            logging.INFO,
+            "apify_actor_completed",
+            f"Actor {SEARCH_ACTOR_ID} retornó {len(items)} ítems"
+            + (" (corte anticipado)" if aborted_early else ""),
+            actor_id=SEARCH_ACTOR_ID,
+            items_count=len(items),
+            aborted_early=aborted_early,
+            duration_ms=duration_ms,
+        )
+        return items
+
     def discover_top_competitors(
         self,
         pyme_type: str,
@@ -225,7 +437,7 @@ class ApifyInstagramScraper:
         top_n: int | None = None,
         search_limit: int | None = None,
     ) -> list[DiscoveredAccount]:
-        """Busca cuentas locales por `(pyme_type, city)` y retorna estrictamente el Top 3 por seguidores."""
+        """Busca cuentas locales por `(pyme_type, city)` y retorna estrictamente el Top 3."""
         effective_top_n = top_n if top_n is not None else self.top_competitors
         if effective_top_n < 1 or effective_top_n > MAX_TOP_COMPETITORS:
             raise ValueError(
@@ -243,15 +455,17 @@ class ApifyInstagramScraper:
             query=query,
             top_n=effective_top_n,
             search_limit=effective_search_limit,
+            discovery_min_profiles=self.discovery_min_profiles,
+            discovery_cutoff_seconds=self.discovery_cutoff_seconds,
         )
 
-        raw_candidates = self._run_actor(
-            SEARCH_ACTOR_ID,
+        raw_candidates = self._run_search_actor_with_cutoff(
             {
                 "search": query,
                 "searchType": "user",
                 "searchLimit": effective_search_limit,
             },
+            search_limit=effective_search_limit,
         )
 
         candidates: dict[str, dict[str, Any]] = {}
@@ -294,11 +508,8 @@ class ApifyInstagramScraper:
                 if existing["name"] == handle and name != handle:
                     existing["name"] = name
 
-        # Enriquecer con apify/instagram-profile-scraper solo los candidatos sin followersCount.
         missing_handles = [
-            handle
-            for handle, data in candidates.items()
-            if data["followers_count"] is None
+            handle for handle, data in candidates.items() if data["followers_count"] is None
         ]
         if missing_handles:
             log_event(
@@ -311,10 +522,7 @@ class ApifyInstagramScraper:
             )
             profile_items = self._run_actor(
                 PROFILE_ACTOR_ID,
-                {
-                    "usernames": missing_handles,
-                    "includeContacts": False,
-                },
+                {"usernames": missing_handles, "includeContacts": False},
             )
             for profile in profile_items:
                 raw_username = profile.get("username") or profile.get("inputUrl")
@@ -371,7 +579,8 @@ class ApifyInstagramScraper:
                 logger,
                 logging.WARNING,
                 "discovery_fewer_than_top_n",
-                f"Solo se encontraron {len(top_accounts)} cuentas públicas (objetivo Top {effective_top_n}) para '{query}'.",
+                f"Solo se encontraron {len(top_accounts)} cuentas públicas "
+                f"(objetivo Top {effective_top_n}) para '{query}'.",
                 query=query,
                 found=len(top_accounts),
                 target_top_n=effective_top_n,
@@ -445,11 +654,13 @@ class ApifyInstagramScraper:
 
         results: list[tuple[str, dict[str, Any]]] = []
         if mode in ("both", "posts"):
-            for item in self.fetch_posts(handles, results_limit=results_limit):
-                results.append((POST_ACTOR_ID, item))
-
+            results.extend(
+                (POST_ACTOR_ID, item)
+                for item in self.fetch_posts(handles, results_limit=results_limit)
+            )
         if mode in ("both", "reels"):
-            for item in self.fetch_reels(handles, results_limit=results_limit):
-                results.append((REEL_ACTOR_ID, item))
-
+            results.extend(
+                (REEL_ACTOR_ID, item)
+                for item in self.fetch_reels(handles, results_limit=results_limit)
+            )
         return results

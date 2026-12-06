@@ -1,7 +1,8 @@
-"""Descarga local de miniaturas/imágenes de Instagram antes de que expiren."""
+"""Descarga atómica local de miniaturas/imágenes de Instagram antes de que expiren."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 from pathlib import Path
@@ -9,11 +10,11 @@ from typing import Any
 
 import httpx
 
-from worker.file_storage import MODULE_ROOT, to_relative_posix_path
-from worker.logger import log_event
-from worker.normalizer import normalize_handle, sanitize_path_segment
+from app.core.logging import log_event
+from app.modules.instagram.normalizer import normalize_handle, sanitize_path_segment
+from app.modules.instagram.storage import API_ROOT, to_relative_posix_path
 
-logger = logging.getLogger("worker.media")
+logger = logging.getLogger("app.modules.instagram.media")
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -26,13 +27,13 @@ class MediaDownloadError(RuntimeError):
 
 
 class MediaDownloader:
-    """Descarga `displayUrl` en `data/media/{cacheKey}/{ig_handle}/{shortcode}.jpg`."""
+    """Descarga `displayUrl` en `data/instagram/media/{cacheKey}/{ig_handle}/{shortcode}.jpg`."""
 
     def __init__(
         self,
         *,
         data_dir: Path,
-        base_dir: Path = MODULE_ROOT,
+        base_dir: Path = API_ROOT,
         timeout_seconds: float = 20.0,
         max_retries: int = 2,
         http_client: httpx.Client | None = None,
@@ -58,13 +59,7 @@ class MediaDownloader:
     def __exit__(self, *_: Any) -> None:
         self.close()
 
-    def build_target_path(
-        self,
-        *,
-        cache_key: str,
-        ig_handle: str,
-        shortcode: str,
-    ) -> Path:
+    def build_target_path(self, *, cache_key: str, ig_handle: str, shortcode: str) -> Path:
         safe_cache_key = sanitize_path_segment(cache_key)
         safe_handle = sanitize_path_segment(normalize_handle(ig_handle))
         safe_shortcode = sanitize_path_segment(shortcode)
@@ -111,7 +106,7 @@ class MediaDownloader:
                         f"Respuesta vacía al descargar imagen para {ig_handle}/{shortcode}."
                     )
 
-                with open(tmp_path, "wb") as handle:
+                with tmp_path.open("wb") as handle:
                     handle.write(content)
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -120,16 +115,14 @@ class MediaDownloader:
                 return to_relative_posix_path(target_path, base_dir=self.base_dir)
             except Exception as exc:
                 last_error = exc
-                if tmp_path.exists():
-                    try:
-                        tmp_path.unlink()
-                    except OSError:
-                        pass
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
                 log_event(
                     logger,
                     logging.WARNING,
                     "media_download_retry_failed",
-                    f"Intento {attempt}/{self.max_retries} fallido descargando imagen {ig_handle}/{shortcode}: {exc}",
+                    f"Intento {attempt}/{self.max_retries} fallido descargando "
+                    f"{ig_handle}/{shortcode}: {exc}",
                     attempt=attempt,
                     max_retries=self.max_retries,
                     ig_handle=ig_handle,
