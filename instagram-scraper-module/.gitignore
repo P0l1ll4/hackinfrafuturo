@@ -1,0 +1,23 @@
+# Credenciales locales
+.env
+
+# Entornos y dependencias
+node_modules/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Datos locales generados (datasets, media, logs e índice)
+data/cache_index.json
+data/cache_index.json.tmp
+data/.cache_index.lock
+data/datasets/*.json
+data/datasets/*.tmp
+data/media/*
+data/logs/*.log
+data/logs/*.log.*
+!data/datasets/.gitkeep
+!data/media/.gitkeep
+!data/logs/.gitkeep
