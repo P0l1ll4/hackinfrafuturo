@@ -7,6 +7,7 @@ from typing import Any
 
 from app.agents.tools.base import AgentTool, ToolDefinition, ToolResult
 from app.agents.tools.geo_tool import GeoAnalysisTool, GeoWebsiteAuditTool
+from app.agents.tools.gmaps_tool import GmapsCompetitorsTool
 from app.agents.tools.instagram_tool import InstagramCompetitorsTool
 
 
@@ -46,12 +47,14 @@ class ToolRegistry:
 
 def build_default_registry(
     *,
+    gmaps_tool: GmapsCompetitorsTool | None = None,
     instagram_tool: InstagramCompetitorsTool | None = None,
     geo_analysis_tool: GeoAnalysisTool | None = None,
     geo_audit_tool: GeoWebsiteAuditTool | None = None,
 ) -> ToolRegistry:
-    """Construye el registro estándar con todos los tools del proyecto (GEO + Instagram)."""
+    """Construye el registro estándar con los 3 dominios del proyecto (GMaps + Instagram + GEO)."""
     registry = ToolRegistry()
+    registry.register(gmaps_tool or GmapsCompetitorsTool())
     registry.register(instagram_tool or InstagramCompetitorsTool())
     registry.register(geo_analysis_tool or GeoAnalysisTool())
     registry.register(geo_audit_tool or GeoWebsiteAuditTool())

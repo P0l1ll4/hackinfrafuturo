@@ -1,4 +1,4 @@
-"""Catálogo público de Agent Tools estandarizados (GEO + Instagram)."""
+"""Catálogo público de Agent Tools estandarizados (Google Maps + Instagram + GEO)."""
 
 from app.agents.tools.base import AgentTool, ToolDefinition, ToolResult
 from app.agents.tools.geo_tool import (
@@ -7,6 +7,7 @@ from app.agents.tools.geo_tool import (
     GeoWebsiteAuditInput,
     GeoWebsiteAuditTool,
 )
+from app.agents.tools.gmaps_tool import GmapsCompetitorsInput, GmapsCompetitorsTool
 from app.agents.tools.instagram_tool import (
     InstagramCompetitorsTool,
     InstagramTopCompetitorsInput,
@@ -19,6 +20,8 @@ __all__ = [
     "GeoAnalysisTool",
     "GeoWebsiteAuditInput",
     "GeoWebsiteAuditTool",
+    "GmapsCompetitorsInput",
+    "GmapsCompetitorsTool",
     "InstagramCompetitorsTool",
     "InstagramTopCompetitorsInput",
     "ToolDefinition",

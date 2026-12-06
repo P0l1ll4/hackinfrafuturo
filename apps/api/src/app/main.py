@@ -9,6 +9,8 @@ from app.core.config import get_settings
 from app.core.logging import configure_logging
 from app.modules.geo.service import fail_interrupted_rounds
 from app.modules.geo.store import get_store
+from app.modules.gmaps.service import fail_interrupted_gmaps_jobs
+from app.modules.gmaps.storage import get_gmaps_storage
 from app.modules.instagram.service import fail_interrupted_scrapes
 from app.modules.instagram.storage import get_instagram_storage
 
@@ -20,6 +22,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     # Si el servidor se reinició con tareas en segundo plano a medias, se marcan como fallidas.
     await fail_interrupted_rounds(get_store())
     await fail_interrupted_scrapes(get_instagram_storage())
+    await fail_interrupted_gmaps_jobs(get_gmaps_storage())
     yield
 
 

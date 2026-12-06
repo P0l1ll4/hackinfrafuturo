@@ -1,6 +1,6 @@
 # HackInfraFuturo API (`apps/api`)
 
-Backend unificado en **Python 3.12+**, **FastAPI**, **Pydantic v2** y **`uv`** que agrupa los módulos de dominio (**GEO** e **Instagram**) y los expone bajo una capa estandarizada de **Agent Tools** lista para ser consumida por el agente de IA.
+Backend unificado en **Python 3.12+**, **FastAPI**, **Pydantic v2** y **`uv`** que agrupa los tres módulos de dominio (**Google Maps**, **Instagram** y **GEO**) y los expone bajo una capa estandarizada de **Agent Tools** lista para ser consumida por el agente de IA.
 
 ## Estructura estandarizada
 
@@ -10,6 +10,7 @@ apps/api/
 ├── pyproject.toml                    # Dependencias, Ruff y Pytest
 ├── data/                             # Persistencia local (ignorada en git)
 │   ├── geo/                          # Colecciones JSON normalizadas de GEO
+│   ├── gmaps/                        # Perfiles + Reseñas 24m + TTL 7d de Google Maps
 │   ├── instagram/                    # Cache-Aside 30 días (cache_index.json, datasets/, media/)
 │   └── logs/                         # Logs estructurados JSONL (app.log y errors.log)
 ├── src/app/
@@ -17,18 +18,21 @@ apps/api/
 │   ├── core/
 │   │   ├── config.py                 # Settings unificados (pydantic-settings)
 │   │   └── logging.py                # Logger JSONL rotativo compartido
-│   ├── api/v1/router.py              # Registra /geo, /instagram y /tools
+│   ├── api/v1/router.py              # Registra /gmaps, /geo, /instagram y /tools
 │   ├── modules/
-│   │   ├── geo/                      # Módulo de análisis GEO (visibilidad en IA + auditoría web)
-│   │   └── instagram/                # Módulo de scraping automático Top 3 + Cache-Aside 30 días
+│   │   ├── gmaps/                    # Dominio 1: Google Maps (perfiles, reseñas 24m, PII, rachas)
+│   │   ├── instagram/                # Dominio 2: Instagram automático Top 3 + Cache-Aside 30 días
+│   │   └── geo/                      # Dominio 3: análisis GEO (visibilidad en IA + auditoría web)
 │   └── agents/
 │       └── tools/                    # Capa estándar de tools para el agente de IA
 │           ├── base.py               # Contrato AgentTool / ToolDefinition / ToolResult
-│           ├── geo_tool.py           # Tools: geo_analyze_brand y geo_audit_website
+│           ├── gmaps_tool.py         # Tool: gmaps_analyze_competitors
 │           ├── instagram_tool.py     # Tool: instagram_scrape_top_competitors
+│           ├── geo_tool.py           # Tools: geo_analyze_brand y geo_audit_website
 │           ├── registry.py           # ToolRegistry (JSON Schema + formato OpenAI/Velum)
 │           └── routes.py             # Endpoints /api/v1/tools
 └── tests/
+    ├── test_gmaps.py                 # Pruebas del módulo Google Maps (PII, rachas, TTL 7d, delta, 24h)
     ├── test_geo.py                   # Pruebas del módulo GEO
     ├── test_instagram.py             # Pruebas del módulo Instagram (Top 3, Cache-Aside, API, logs)
     └── test_agent_tools.py           # Pruebas del registro y ejecución estándar de Agent Tools
@@ -52,9 +56,9 @@ uv run uvicorn app.main:app --reload
 
 Endpoints principales:
 - `GET /health`
+- `POST /api/v1/gmaps/analyze`, `POST /api/v1/gmaps/refresh`, `GET /api/v1/gmaps/{clients,places,places/{id}/reviews}` — Módulo Google Maps.
 - `GET/POST /api/v1/geo/...` — Módulo GEO (marcas, preguntas, rondas, fuentes, auditoría, informe).
-- `POST /api/v1/instagram/scrape` — Scraping automático Top 3 con caché local de 30 días.
-- `GET /api/v1/instagram/cache` y `GET /api/v1/instagram/datasets/{cache_key}`
+- `POST /api/v1/instagram/scrape`, `GET /api/v1/instagram/{cache,datasets/{cache_key}}` — Módulo Instagram.
 - `GET /api/v1/tools`, `GET /api/v1/tools/openai`, `POST /api/v1/tools/{tool_name}/invoke`
 
 ### Ejecutar Instagram por CLI (modo automático Top 3)

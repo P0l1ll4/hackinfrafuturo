@@ -43,6 +43,15 @@ class Settings(BaseSettings):
     instagram_discovery_cutoff_seconds: float = Field(default=30.0, gt=0)
     instagram_max_posts_per_profile: int = Field(default=10, ge=1)
 
+    # Google Maps (Perfiles + Reseñas 24 meses + TTL 7 días por local)
+    gmaps_data_dir: Path = Path("data/gmaps")
+    gmaps_place_ttl_days: int = Field(default=7, ge=1)
+    gmaps_manual_refresh_cooldown_hours: int = Field(default=24, ge=1)
+    gmaps_review_window_months: int = Field(default=24, ge=1)
+    gmaps_default_max_competitors: int = Field(default=5, ge=1, le=20)
+    gmaps_max_reviews_per_place: int = Field(default=50, ge=1, le=500)
+    gmaps_delta_known_streak_cutoff: int = Field(default=5, ge=1)
+
     # Logs estructurados (JSONL)
     logs_dir: Path = Path("data/logs")
     log_level: str = "INFO"
